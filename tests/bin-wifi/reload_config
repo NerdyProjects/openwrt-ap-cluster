@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for netifd: restarts the real hostapd with the channel from UCI.
+d=/etc/apcluster
+kill "$(cat $d/hostapd.pid 2>/dev/null)" 2>/dev/null; sleep 0.5
+uci -q get wireless.cl_w_home_0.ssid >/dev/null || exit 0
+cat > $d/hostapd.conf <<C
+interface=w_home-0
+driver=nl80211
+ssid=$(uci get wireless.cl_w_home_0.ssid)
+hw_mode=g
+channel=$(uci get wireless.radio0.channel)
+C
+hostapd -B -P $d/hostapd.pid $d/hostapd.conf >/dev/null

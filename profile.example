@@ -1,0 +1,100 @@
+# Shared profile. Section names: a-z, 0-9, _, at most 8 characters, unique across
+# all types. Commented out: everything else there is.
+
+config cluster 'cluster'
+	option country 'DE'
+#	option zonename 'Europe/Berlin'		# time zone of all APs, easiest picked in LuCI
+#	option timezone 'CET-1CEST,M3.5.0,M10.5.0/3'	# belongs to zonename (POSIX form)
+#	option address '192.168.1.5/24'		# moves with the leader
+#	option replan '4'			# plan channels daily at 4 am
+#	option management 'mgmt'		# network in which the APs have an address (default: lan)
+#	option root_password '$5$...'		# the hash only; set it in LuCI under Profile
+#	list ssh_key 'ssh-ed25519 AAAA... me@laptop'	# root access on all APs
+
+# --- Networks: one VLAN each. 'lan' (untagged) always exists. ---
+
+config network 'guest'				# gateway is an external firewall
+	option vlan '20'
+	option gateway 'external'
+	option gateway_ip '10.20.0.1'		# needed for isolate only
+#	list gateway_mac '02:00:00:00:aa:01'	# instead of or in addition to the IP, e.g. second CARP box
+
+#config network 'mgmt'				# transport only, unless it is management
+#	option vlan '99'
+
+#config network 'iot'				# gateway is an AP, uplink to WAN
+#	option vlan '40'
+#	option gateway 'cellar'
+#	option subnet '10.40.0.1/24'		# address of the gateway, DHCP from it
+#	option uplink 'wan'			# firewall zone; 'none' = no uplink
+#	option leasetime '1h'			# default 12h
+
+#config network 'vpn'				# gateway is an AP, uplink through WireGuard
+#	option vlan '30'
+#	option gateway 'cellar'
+#	option subnet '10.30.0.1/24'
+#	option uplink 'wireguard'		# reads /etc/apcluster/wg/vpn.conf on 'cellar'
+#	option wireguard 'provider'		# /etc/apcluster/wg/provider.conf instead
+
+# --- Wi-Fi ---
+# encryption: psk2 (default), sae-mixed, sae, owe, none
+# Options apcluster does not know go to wifi-iface unchanged.
+
+config wifi 'w_home'
+	option ssid 'Home'
+	option encryption 'sae-mixed'
+	option key 'change-me'
+#	option ieee80211r '1'			# fast roaming
+#	option hidden '1'
+
+config wifi 'w_guest'
+	option ssid 'Guest'
+	option network 'guest'
+	option encryption 'psk2'
+	option key 'change-me'
+	option isolate '1'
+#	list allow_ip '10.20.0.50'		# reachable anyway, e.g. a wired printer
+#	list allow_mac '02:00:00:00:bb:01'	# the same by MAC
+#	list node '!garden'			# everywhere but on 'garden'
+
+#config wifi 'w_iot'
+#	option ssid 'IoT'
+#	option network 'iot'
+#	option key 'change-me'
+#	list band '2g'				# 2.4 GHz only (default: 2g and 5g)
+#	list node 'cellar'			# on 'cellar' only
+#	option disabled '1'
+
+# --- Radios: later sections win ---
+# Options apcluster does not know go to wifi-device.
+
+config radio
+	option band '2g'
+	list channels '1'			# channels the planning may choose
+	list channels '6'
+	list channels '11'
+
+config radio
+	option band '5g'
+	option width '80'			# at most; less where the radio cannot do it
+	list channels '36'			# one channel per 80 MHz block
+	list channels '52'
+	list channels '100'
+
+#config radio
+#	option band '5g'
+#	option node 'garden'
+#	option channel '36'			# fixed, e.g. because of mesh
+#	option txpower '17'			# dBm
+
+# --- Access points: only for names, exceptions and gateways ---
+
+#config node 'cellar'
+#	option mac '02:00:00:00:00:01'		# MAC of br-lan, see the status page
+#	option hostname 'AP-Cellar'		# also via the pencil on the status page
+#	list access 'lan3:guest'		# port untagged in the guest network (DSA only)
+
+#config node 'garden'
+#	option mac '02:00:00:00:00:02'
+#	list trunk 'lan1'			# only these ports carry all VLANs
+#	list trunk 'mesh0'			# wifi-iface with option ifname 'mesh0', network 'lan'

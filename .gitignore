@@ -1,0 +1,19 @@
+# Keys of a cluster: whoever has them is in it. The .pub belongs to its private
+# key; prepare.sh makes a new pair if either is missing.
+cluster.key
+cluster.key.adopt
+cluster.key.adopt.pub
+*.key
+
+# Own SSH keys and profiles with real Wi-Fi passwords
+testkey
+testkey.pub
+profil
+profile
+testprofil
+
+# Output of prepare.sh, holds the cluster key
+out/
+
+# Built by tests/deps.sh
+tests/.deps/

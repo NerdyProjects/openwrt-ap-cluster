@@ -1,0 +1,10 @@
+#!/bin/sh
+# First boot of an image: turns the device into a plain AP if the image asks
+# for it (option ap_mode 1). Runs once; a sysupgrade keeps ap_mode 0.
+
+chmod 600 /etc/config/apcluster /etc/config/apcluster_profile
+[ "$(uci -q get apcluster.main.ap_mode)" = 1 ] || exit 0
+/usr/libexec/apcluster/ap-mode
+uci set apcluster.main.ap_mode='0'
+uci commit apcluster
+exit 0

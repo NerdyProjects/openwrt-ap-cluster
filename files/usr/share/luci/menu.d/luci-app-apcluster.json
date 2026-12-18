@@ -1,0 +1,18 @@
+{
+	"admin/network/apcluster": {
+		"title": "AP Cluster",
+		"order": 15,
+		"action": { "type": "alias", "path": "admin/network/apcluster/status" },
+		"depends": { "acl": [ "luci-app-apcluster" ] }
+	},
+	"admin/network/apcluster/status": {
+		"title": "Status",
+		"order": 10,
+		"action": { "type": "view", "path": "apcluster/status" }
+	},
+	"admin/network/apcluster/profile": {
+		"title": "Profile",
+		"order": 20,
+		"action": { "type": "view", "path": "apcluster/profile" }
+	}
+}

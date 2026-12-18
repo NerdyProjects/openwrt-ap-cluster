@@ -1,0 +1,5 @@
+# Local to this device, never distributed. See README.md.
+config node 'main'
+	option enabled '0'
+	option ap_mode '0'
+	option key ''

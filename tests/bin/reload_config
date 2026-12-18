@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for netifd: VLAN 666 simulates a change that cuts the uplink.
+if grep -q "'666'" /etc/config/network; then ip link set uplink down; else ip link set uplink up; fi

@@ -1,0 +1,16 @@
+config wifi-device 'radio0'
+	option type 'mac80211'
+	option band '2g'
+	option channel '1'
+	option htmode 'HE20'
+
+config wifi-device 'radio1'
+	option type 'mac80211'
+	option band '5g'
+	option channel '44'
+	option htmode 'HE40'
+
+config wifi-iface 'mesh_garden'
+	option device 'radio1'
+	option mode 'mesh'
+	option mesh_id 'garden'

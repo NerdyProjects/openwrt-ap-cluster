@@ -1,0 +1,74 @@
+#!/bin/sh
+# Completes an installation that was unpacked from a bundle (by install.sh, or
+# when another node adopts this one). -a also makes it a plain access point.
+D=/etc/apcluster
+umask 077
+chmod 700 $D
+
+# A node that already belongs to a cluster keeps its key and its profile.
+[ -s $D/new-config ] && [ -z "$(uci -q get apcluster.main.key)" ] && mv $D/new-config /etc/config/apcluster
+[ -s $D/new-profile ] && [ ! -s /etc/config/apcluster_profile ] && mv $D/new-profile /etc/config/apcluster_profile
+rm -f $D/new-config $D/new-profile
+
+# Program files that the new version no longer has go, or an old module would stay
+# and the node would never report the new version.
+if [ -s $D/new-manifest ]; then
+	find /usr/share/ucode/apcluster /usr/libexec/apcluster /www/luci-static/resources/view/apcluster -type f 2>/dev/null |
+		while read -r f; do grep -qxF "$f" $D/new-manifest || rm -f "$f"; done
+	rm -f $D/new-manifest
+fi
+touch /etc/config/apcluster_profile
+chmod 600 /etc/config/apcluster /etc/config/apcluster_profile $D/adopt.key $D/authorized_keys $D/wg/* 2>/dev/null
+
+# Logins: the cluster's keys are added. A device that waited open for adoption
+# (firstboot-generic.sh: announcer, no root password) now holds the cluster key,
+# so root gets a random password in any case; the profile's root_password, set in
+# LuCI, replaces it. Password logins over SSH go off only if one of your own keys
+# is there to log in with. A device installed with install.sh keeps its logins.
+if [ -s $D/authorized_keys ]; then
+	mkdir -p /etc/dropbear
+	touch /etc/dropbear/authorized_keys
+	# One by one: busybox grep -f with an empty file matches every line.
+	while read -r k; do
+		[ -n "$k" ] && ! grep -qxF -- "$k" /etc/dropbear/authorized_keys && echo "$k" >> /etc/dropbear/authorized_keys
+	done < $D/authorized_keys
+	chmod 600 /etc/dropbear/authorized_keys
+fi
+own_key() {
+	grep -v ' apcluster-adopt$' /etc/dropbear/authorized_keys 2>/dev/null | grep -qE '^(ssh-|ecdsa-|sk-)'
+}
+if [ -e /etc/init.d/apcluster-announce ] && grep -q '^root::' /etc/shadow; then
+	pw=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 24)
+	printf '%s\n%s\n' "$pw" "$pw" | passwd root >/dev/null 2>&1
+fi
+if [ -e /etc/init.d/apcluster-announce ] && own_key; then
+	uci -q batch <<-UCI
+	set dropbear.@dropbear[0].PasswordAuth='off'
+	set dropbear.@dropbear[0].RootPasswordAuth='off'
+	commit dropbear
+	UCI
+	/etc/init.d/dropbear reload
+fi
+
+# sysupgrade keeps /etc/apcluster/ with a copy of the program, and the script that
+# puts it back when an upgrade's image lacks it (see 95-apcluster-restore).
+printf '%s\n' $D/ /etc/uci-defaults/95-apcluster-restore > /lib/upgrade/keep.d/apcluster
+sh /etc/uci-defaults/95-apcluster-restore
+
+# The announcer from the Firmware Selector script has done its job.
+if [ -e /etc/init.d/apcluster-announce ]; then
+	/etc/init.d/apcluster-announce disable
+	/etc/init.d/apcluster-announce stop
+	rm -rf /etc/init.d/apcluster-announce /usr/share/apcluster-announce
+fi
+
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+/etc/init.d/rpcd reload 2>/dev/null
+/etc/init.d/apcluster enable
+/etc/init.d/apcluster restart
+if [ "$1" = -a ]; then
+	/usr/libexec/apcluster/ap-mode
+	# Later, so this SSH session can end first; link-local addresses stay.
+	(sleep 3; reload_config) >/dev/null 2>&1 </dev/null &
+fi
+exit 0

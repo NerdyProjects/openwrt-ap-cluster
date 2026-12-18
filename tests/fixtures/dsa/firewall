@@ -1,0 +1,12 @@
+config defaults
+	option input 'REJECT'
+
+config zone
+	option name 'lan'
+	list network 'lan'
+	option input 'ACCEPT'
+
+config zone
+	option name 'wan'
+	list network 'wan'
+	option masq '1'

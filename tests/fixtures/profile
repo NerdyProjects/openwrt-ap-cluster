@@ -1,0 +1,59 @@
+config cluster 'cluster'
+	option country 'DE'
+	option address '10.9.9.9/24'
+
+config network 'guest'
+	option vlan '20'
+	option gateway 'external'
+	option gateway_mac '02:AA:00:00:00:01'
+	option gateway_ip '10.20.0.1'
+
+config network 'vpn'
+	option vlan '130'
+	option gateway 'cellar'
+	option subnet '10.30.0.1/24'
+	option uplink 'wireguard'
+
+config network 'iot'
+	option vlan '40'
+	option gateway 'cellar'
+	option subnet '10.40.0.1/28'
+	option uplink 'wan'
+
+config wifi 'w_home'
+	option ssid 'Home'
+	option encryption 'sae-mixed'
+	option key 'secret-home'
+	option ieee80211r '1'
+
+config wifi 'w_guest'
+	option ssid 'Guest'
+	option network 'guest'
+	option key 'secret-guest'
+	option isolate '1'
+	list node '!garden'
+
+config wifi 'w_vpn'
+	option ssid 'Home VPN'
+	option network 'vpn'
+	option key 'secret-vpn'
+	option isolate '1'
+	list band '5g'
+	list allow_mac '02:cc:00:00:00:99'
+
+config radio
+	option band '5g'
+	option channel '36'
+	option width '80'
+
+config radio
+	option band '5g'
+	option node 'garden'
+	option channel '100'
+
+config node 'cellar'
+	option mac '02:00:00:00:00:01'
+	list access 'lan3:iot'
+
+config node 'garden'
+	option mac '02:00:00:00:00:02'

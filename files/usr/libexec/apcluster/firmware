@@ -1,0 +1,82 @@
+#!/bin/sh
+# Firmware for the cluster's rollout (apclusterd):
+#   firmware info <image>            prints the image's metadata (JSON)
+#   firmware flash <address> <image> flashes a node, keeping its settings
+#   firmware flash local <image>     flashes this node
+#   firmware owut <address>|local [version]
+#                                    the node builds its own image with owut (same
+#                                    packages, its model) and installs it, settings
+#                                    kept; exit 10: nothing to upgrade
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+cmd=$1 img=$3
+# Logs in to a node as root with the adoption key. With APC_HOSTKEY (the node's
+# host key, from its authenticated hello) only if the node shows that key; without
+# (a new device, or one with an older version) any key is taken.
+login() {
+	if [ -n "$APC_HOSTKEY" ]; then
+		h=$(mktemp -d)
+		mkdir "$h/.ssh"
+		echo "$1 $APC_HOSTKEY" > "$h/.ssh/known_hosts"
+		HOME=$h ssh -i /etc/apcluster/adopt.key "root@$1" "$2"
+		r=$?
+		rm -rf "$h"
+		return $r
+	fi
+	ssh -i /etc/apcluster/adopt.key -y -y "root@$1" "$2"
+}
+
+[ "$cmd" = info ] && img=$2
+
+# Run on the node: build and download first, which can fail without harm, then
+# install in the background, as the node reboots. Without -V, owut stays at the
+# installed release and takes its newest build.
+owut_script() {
+	cat <<-OWUT
+	command -v owut >/dev/null || { echo 'owut is not installed' >&2; exit 5; }
+	out=\$(owut download ${1:+-V $1} 2>&1); rc=\$?
+	echo "\$out" | tail -n 5 >&2
+	[ \$rc = 0 ] || exit 6
+	echo "\$out" | grep -q 'There are no changes' && exit 10
+	(sleep 2; owut install) </dev/null >/dev/null 2>&1 &
+	exit 0
+	OWUT
+}
+
+if [ "$cmd" = owut ]; then
+	case "$3" in *[!0-9A-Za-z.-]*) echo "bad version '$3'" >&2; exit 1 ;; esac
+	[ "$2" = local ] && exec sh -c "$(owut_script "$3")"
+	login "$2" "$(owut_script "$3")" </dev/null
+	exit $?
+fi
+[ -s "$img" ] || { echo "no image at $img" >&2; exit 1; }
+
+case "$cmd" in
+info)
+	t=$(mktemp)
+	fwtool -q -i "$t" "$img" && cat "$t"
+	r=$?
+	rm -f "$t"
+	exit $r
+	;;
+flash)
+	if [ "$2" = local ]; then
+		sysupgrade -T "$img" || exit 4
+		(sleep 2; sysupgrade "$img") </dev/null >/dev/null 2>&1 &
+		exit 0
+	fi
+	sum=$(sha256sum "$img" | cut -d' ' -f1)
+	size=$(wc -c < "$img")
+	# The image goes through stdin; the node checks that it has room, that it
+	# arrived whole and that it fits, and only then flashes. A refused image goes.
+	login "$2" "
+		free=\$(awk '/MemAvailable/ { print \$2 * 1024 }' /proc/meminfo)
+		[ \$free -gt $((size + 16 * 1024 * 1024)) ] || { echo 'not enough memory for the image' >&2; exit 2; }
+		cat > /tmp/apcluster-firmware.bin
+		[ \"\$(sha256sum /tmp/apcluster-firmware.bin | cut -d' ' -f1)\" = $sum ] || { rm -f /tmp/apcluster-firmware.bin; echo 'image damaged on the way' >&2; exit 3; }
+		sysupgrade -T /tmp/apcluster-firmware.bin || { rm -f /tmp/apcluster-firmware.bin; exit 4; }
+		(sleep 2; sysupgrade /tmp/apcluster-firmware.bin) </dev/null >/dev/null 2>&1 &
+	" < "$img"
+	;;
+*)
+	exit 1
+esac

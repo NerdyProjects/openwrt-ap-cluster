@@ -1,0 +1,26 @@
+#!/bin/sh
+# Adopts a new node: installs this node's program, the cluster key and the
+# adoption key there over SSH. The login works with the adoption key (firstboot.sh
+# from prepare.sh) or, on a device without root password, with none at all
+# (firstboot-generic.sh). Usage: adopt fe80::1%br-lan
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+set -o pipefail 2>/dev/null
+# Logs in to a node as root with the adoption key. With APC_HOSTKEY (the node's
+# host key, from its authenticated hello) only if the node shows that key; without
+# (a new device, or one with an older version) any key is taken.
+login() {
+	if [ -n "$APC_HOSTKEY" ]; then
+		h=$(mktemp -d)
+		mkdir "$h/.ssh"
+		echo "$1 $APC_HOSTKEY" > "$h/.ssh/known_hosts"
+		HOME=$h ssh -i /etc/apcluster/adopt.key "root@$1" "$2"
+		r=$?
+		rm -rf "$h"
+		return $r
+	fi
+	ssh -i /etc/apcluster/adopt.key -y -y "root@$1" "$2"
+}
+
+# A new device's host key is unknown, so nothing is checked there; a reflashed one
+# keeps its link-local address but gets a new key. Updates of nodes are checked.
+/usr/libexec/apcluster/bundle | login "$1" 'tar -xzf - -C / && /usr/libexec/apcluster/setup'

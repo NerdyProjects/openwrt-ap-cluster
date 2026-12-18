@@ -1,0 +1,32 @@
+#!/bin/sh
+# Writes all a new node needs to stdout, as tar.gz: this node's program, the
+# cluster key and the adoption key. The profile it fetches from the cluster.
+# Unpacked on the new node with "tar -xzf - -C /", then run setup there.
+set -e
+umask 077
+t=$(mktemp -d)
+l=$(mktemp)
+trap 'rm -rf "$t" "$l"' EXIT
+
+mkdir -p "$t/etc/apcluster"
+printf "config node 'main'\n\toption enabled '1'\n\toption ap_mode '0'\n\toption key '%s'\n" \
+	"$(uci -q get apcluster.main.key)" > "$t/etc/apcluster/new-config"
+cp /etc/apcluster/adopt.key "$t/etc/apcluster/"
+# Who may log in on cluster nodes: your keys and the adoption key.
+{
+	cat /etc/apcluster/authorized_keys 2>/dev/null
+	dropbearkey -y -f /etc/apcluster/adopt.key | grep '^ssh-' | sed 's/ [^ ]*$/ apcluster-adopt/'
+} | awk '!seen[$1 " " $2]++' > "$t/etc/apcluster/authorized_keys"
+cd /
+for f in $(find usr/sbin/apclusterd etc/init.d/apcluster etc/uci-defaults/95-apcluster-restore \
+		usr/share/ucode/apcluster usr/libexec/apcluster \
+		usr/share/luci/menu.d/luci-app-apcluster.json usr/share/rpcd/acl.d/luci-app-apcluster.json \
+		www/luci-static/resources/view/apcluster -type f 2>/dev/null); do
+	mkdir -p "$t/${f%/*}"
+	cp -p "$f" "$t/$f"
+	echo "/$f" >> "$t/etc/apcluster/new-manifest"
+done
+# Files only: directory entries would change the modes of / and /etc.
+cd "$t"
+find . -type f > "$l"
+tar -czf - -T "$l"

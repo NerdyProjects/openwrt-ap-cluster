@@ -1,0 +1,1223 @@
+#!/usr/bin/env ucode
+// apclusterd - controllerless configuration sharing for OpenWrt access points.
+//
+// Every node multicasts a sealed "hello" on the lan every 10 s: who am I, which
+// profile revision do I have, which clients do I serve. A node that sees a newer
+// revision asks for it ("want") and gets it ("profile"). "bye" announces a clean stop.
+// Every packet carries (epoch, t), so a recorded packet cannot be played back.
+// A device that waits to be adopted announces itself with a plain "APCN" packet;
+// it is listed, and adopted only when someone asks for it (adopt()).
+//
+// Nodes never agree on anything: each acts on what it has heard lately, and these
+// views differ while nodes come and go. That is fine because a revision can be
+// compared without asking anyone, and the leader only holds a convenience address.
+//
+// An edit is tried on the node where it was made. Only if that node can still
+// reach the others afterwards does the edit become a revision and spread.
+'use strict';
+
+import * as uloop from 'uloop';
+import * as libuci from 'uci';
+import * as libubus from 'ubus';
+import * as socket from 'socket';
+import { sha256 } from 'digest';
+import { readfile, writefile, rename, unlink, mkdir, chmod, glob, access, popen } from 'fs';
+import { create as create_seal } from 'apcluster.seal';
+import { load as load_profile, channel_choice } from 'apcluster.profile';
+import { render, isolation_rules, CONFIGS, WG_DIR, PORT } from 'apcluster.render';
+import { probe, announce } from 'apcluster.arp';
+import * as radio from 'apcluster.radio';
+import { plan } from 'apcluster.plan';
+import * as stats from 'apcluster.stats';
+import { root_password, ssh_keys, HASH } from 'apcluster.access';
+
+const PROTOCOL = 2;	// bump on incompatible packet changes
+const RENDERER = 5;	// bump to make every node re-render after an upgrade
+const GROUP = "ff02::1";		// all-nodes: needs neither IPv4 nor a multicast join
+const HELLO = 10, TIMEOUT = 35;		// seconds
+const LISTEN = 25;			// a node without a published profile listens first
+const TRIAL = 120, SETTLE = 15;		// a change must prove itself within TRIAL seconds
+const SCAN_SLOT = 15;			// seconds per node, one at a time: who scans sends no beacons.
+					// Two passes over 5 GHz take about 8 s.
+const MAX_PROFILE = 48 * 1024;		// must fit into one UDP datagram
+const ANNOUNCE = "APCN", MAX_CANDIDATES = 32;	// devices waiting for adoption
+const SIGHTING = 120, MAX_SIGHTINGS = 2000;	// how long and how many probe requests are kept
+const SHARED_SIGHTINGS = 64, WEAKEST = -85;	// what of them goes into a hello: the strongest only
+const HELLO_BUDGET = 32 * 1024;		// a hello must fit into one datagram, with room to spare
+// Clients travel as arrays in this order, which halves the size of a hello.
+const CLIENT = [ "mac", "signal", "rx", "tx", "rx_bytes", "tx_bytes", "rx_bps", "tx_bps" ];
+
+const CONF = "/etc/config/", DIR = "/etc/apcluster/", TMP = "/tmp/apcluster/";
+const LIBEXEC = "/usr/libexec/apcluster/", FIRMWARE = "/tmp/apcluster-firmware.bin";
+const ROLL_RUN = 300, ROLL_BACK = 600;	// s a rollout gives a node: to install, then to come back
+const OWUT_RUN = 1200;			// s for owut: the build server may have a queue
+const UNCHANGED = 10;			// exit code of a rollout script: nothing to do on that node
+// What the program version is made of; the LuCI pages are optional and left out.
+const PROGRAM = [ "/usr/sbin/apclusterd", "/etc/init.d/apcluster", "/usr/share/ucode/apcluster/*.uc", "/usr/libexec/apcluster/*" ];
+const PROFILE = CONF + "apcluster_profile", PUBLISHED = DIR + "profile.published",
+	RULES = DIR + "isolation.nft";
+
+let ubus, sock, sock_ifindex, sock_handle, crypto, timer;
+let self = {}, peers = {}, state = {}, trial, rejected, notice, gave_vip;
+let resolved = {};	// "network/ip" -> MACs found by ARP
+let clocks = {}, last_t = 0;	// id -> newest { epoch, t } accepted from that node
+let done_scans = {};	// scan requests already followed, never twice
+let candidates = {};	// mac -> device waiting for adoption
+let rollout;		// the program or firmware update this node runs, see start_rollout()
+let flood = {};		// packets per sender address since the last tick
+const FLOOD = 30;	// more in 10 s than any node sends: the rest is dropped unread
+let sightings = {}, probe_sub, probed = {};	// mac -> band -> { signal, seen }; hostapd objects subscribed to
+let elsewhere = {};	// clients connected to other nodes: the only ones worth hearing
+let radios = [], scans = {}, scan_id, scanning, scan_timer, scan_listener, planning, last_plan, last_replan;
+let profile, profile_hash, errors = [], rendered, last_rules;	// rendered: null until known
+
+function now() {
+	return clock(true)[0];
+}
+
+// Milliseconds of the monotonic clock, strictly increasing for every packet sent.
+function stamp() {
+	let c = clock(true);
+	return last_t = max(c[0] * 1000 + int(c[1] / 1000000), last_t + 1);
+}
+
+function log(msg) {
+	warn(msg + "\n");	// procd forwards stderr to syslog
+}
+
+function run(...argv) {
+	return system(argv) == 0;
+}
+
+// Replace a file atomically; it may contain keys, so it is never world-readable.
+function store(path, data) {
+	let tmp = path + ".new";
+	if (writefile(tmp, data) == null || !chmod(tmp, 0600) || !rename(tmp, path))
+		die(`cannot write ${path}`);
+}
+
+// A private delta directory keeps the user's unsaved LuCI changes out of it.
+function cursor() {
+	return libuci.cursor(CONF, TMP + "uci");
+}
+
+function save_state() {
+	store(DIR + "state.json", sprintf("%J\n", state));
+}
+
+// Order of revisions. Equal numbers only occur after a split network was edited
+// on both sides; the hash then decides, identically on every node.
+function newer(a, b) {
+	if (a.rev != b.rev)
+		return a.rev > b.rev;
+	// Two seeds from images: one that a node runs already beats one that waits.
+	if (a.rev == 0 && !!a.applied != !!b.applied)
+		return !!a.applied;
+	return a.hash > b.hash;
+}
+
+// --- Identity -------------------------------------------------------------
+
+function read_lan() {
+	let st = ubus.call("network.interface.lan", "status");
+	self.lan = st?.l3_device;
+	self.ifindex = int(readfile(`/sys/class/net/${self.lan}/ifindex`)) || null;
+	// Where this node is administered; differs from lan with option management.
+	if (rendered && rendered.management != "lan")
+		st = ubus.call("network.interface." + rendered.management, "status");
+	self.admin = st?.l3_device;
+	self.address = st?.["ipv4-address"]?.[0]?.address;
+	self.mask = st?.["ipv4-address"]?.[0]?.mask;
+}
+
+function read_identity(main) {
+	let mac = trim(readfile(`/sys/class/net/${main.bridge ?? "br-lan"}/address`) ?? readfile(`/sys/class/net/${self.lan}/address`) ?? "");
+	let mem = match(readfile("/proc/meminfo"), /MemTotal:[ \t]+([0-9]+)/);
+	self.id = lc(mac);
+	self.bridge = main.bridge ?? "br-lan";
+	self.priority = int(main.priority ?? 0) || int(int(mem?.[1]) / 1024);	// default: RAM in MB
+	self.board = json(readfile("/etc/board.json") ?? "{}");
+	self.hostname = trim(readfile("/proc/sys/kernel/hostname"));
+	let rel = readfile("/etc/openwrt_release") ?? "", field = k => match(rel, regexp(`${k}='([^']*)'`))?.[1];
+	self.release = join(" ", filter([ field("DISTRIB_RELEASE"), field("DISTRIB_REVISION") ], x => x));
+	let parts = [];
+	for (let pattern in PROGRAM)
+		for (let f in sort(glob(pattern) ?? []))
+			push(parts, f, readfile(f) ?? "");
+	self.version = substr(sha256(join("\n", parts)), 0, 12);
+	// The host key, so rollouts can check they log in to this node and no other.
+	let f = popen("dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key 2>/dev/null");
+	self.hostkey = match(f?.read("all") ?? "", /ssh-ed25519 [A-Za-z0-9+\/]+=*/)?.[0];
+	f?.close();
+}
+
+// Name of this node in the profile, matched by MAC.
+function node_name(id) {
+	for (let name, n in profile?.nodes)
+		if (n.mac == id)
+			return name;
+}
+
+// Everything that influences the rendered result on this device. Uses the hash of
+// the parsed profile, not of the file, which may already be a newer one.
+function signature() {
+	let parts = [ RENDERER, profile_hash, self.bridge, node_name(self.id) ];
+	for (let f in sort(glob(WG_DIR + "*.conf")))
+		push(parts, f, readfile(f));
+	return sha256(sprintf("%J", parts));
+}
+
+// --- Network --------------------------------------------------------------
+
+function send(msg, address) {
+	let packet = crypto.seal({ v: PROTOCOL, id: self.id, epoch: state.epoch, t: stamp(), ...msg });
+	if (!sock?.send(packet, 0, { family: socket.AF_INET6, address: address ?? GROUP, port: PORT, interface: self.lan }))
+		log(`send failed: ${socket.error()}`);
+}
+
+// A starting node does not know the others yet and must not consider itself leader.
+function is_ready() {
+	return now() >= self.started + LISTEN;
+}
+
+// hostapd reports every probe request on our channels, with its signal, also from
+// clients of other access points. Nothing has to be scanned for that, but a client
+// is only heard while it looks around on our channel. Many probe with a random
+// MAC; those of the cluster's own clients use the one they are connected with.
+// Most probe requests come from devices that are not ours, many with a random
+// MAC; one lookup drops them, which keeps a busy place cheap.
+function heard_probe(ev) {
+	let d = ev.data, mac = d?.address;
+	if (!elsewhere[mac] || ev.type != "probe" || type(d.signal) != "int" || type(d.freq) != "int")
+		return;
+	if (!sightings[mac] && length(sightings) >= MAX_SIGHTINGS)
+		return;
+	let s = (sightings[mac] ??= {}), b = radio.band(d.freq), t = now();
+	// One probe arrives once per SSID on the radio: the strongest of a second counts.
+	if (s[b]?.seen != t || d.signal > s[b].signal)
+		s[b] = { signal: d.signal, seen: t };
+}
+
+// Subscribes to hostapd objects that are new; patterns do not work with every ubus.
+function subscribe_probes() {
+	for (let o in ubus.list())
+		if (index(o, "hostapd.") == 0 && !probed[o] && probe_sub.subscribe(o))
+			probed[o] = true;
+}
+
+// A hostapd object went away (Wi-Fi reloaded): subscribe anew on the next tick.
+// Dropping all avoids subscribing twice to those that are still there.
+function lost_probes() {
+	for (let o in probed)
+		probe_sub.unsubscribe(o);
+	probed = {};
+}
+
+// For clients connected somewhere in the cluster but not here: how strong this
+// node hears them, per band: { mac: { band: [ dBm, seconds ago ] } }.
+// Only the strongest are shared, and only those heard well enough to matter.
+function client_sightings(wifi) {
+	let here = {}, cluster = {}, found = [], out = {}, t = now();
+	for (let w in wifi)
+		for (let c in w.clients)
+			here[c.mac] = true;
+	for (let id, p in peers)
+		for (let w in p.wifi)
+			for (let c in w.clients)
+				if (!here[c[0]])
+					cluster[c[0]] = true;
+	elsewhere = cluster;	// what heard_probe() listens for until the next hello
+	for (let mac, bands in sightings)
+		if (cluster[mac])
+			for (let b, s in bands)
+				if (s.signal >= WEAKEST)
+					push(found, [ mac, b, s.signal, t - s.seen ]);
+	sort(found, (a, b) => b[2] - a[2]);
+	for (let f in slice(found, 0, SHARED_SIGHTINGS))
+		(out[f[0]] ??= {})[f[1]] = [ f[2], f[3] ];
+	return out;
+}
+
+// The hello carries clients as arrays (CLIENT); this turns them back into objects.
+function expand(wifi) {
+	return map(wifi ?? [], w => ({ ...w, clients: map(w.clients ?? [], c => {
+		let o = {};
+		for (let i, f in CLIENT)
+			o[f] = c[i];
+		return o;
+	}) }));
+}
+
+function hello() {
+	let wifi = stats.wifi(ubus);
+	let h = {
+		type: "hello", rev: state.rev, hash: state.hash, applied: !trial && signature() == state.applied,
+		ready: is_ready(), priority: self.priority, hostname: self.hostname, address: self.address,
+		model: self.board.model?.name, board: self.board.model?.id, release: self.release, version: self.version,
+		owut: !!access("/usr/bin/owut"), hostkey: self.hostkey, rolling: rollout && !rollout.finished ? rollout.kind : null,
+		uptime: now(), radios, scan_id,
+		wifi: map(wifi, w => ({ ...w, clients: map(w.clients, c => map(CLIENT, f => c[f])) })),
+		sightings: client_sightings(wifi)
+	};
+	// Too big for the budget: first the sightings go, then the clients' details.
+	// The number of clients stays, and the status page says what is missing.
+	if (length(sprintf("%J", h)) > HELLO_BUDGET)
+		h.sightings = {}, h.trimmed = "sightings";
+	if (length(sprintf("%J", h)) > HELLO_BUDGET) {
+		h.wifi = map(h.wifi, w => ({ ...w, count: length(w.clients), clients: [] }));
+		h.trimmed = "clients";
+	}
+	if (h.trimmed && h.trimmed != self.hello?.trimmed)
+		log(`hello too big, ${h.trimmed} left out`);
+	self.hello = h;
+	send(h);
+}
+
+// --- Leader: holds the optional cluster address ---------------------------
+
+// The best node among those heard lately. Views can differ for up to TIMEOUT, so
+// for a moment two nodes or none may feel responsible; nothing but the address
+// depends on it.
+function leader() {
+	let best = is_ready() ? self : null;
+	for (let id, p in peers)
+		if (p.ready && (!best || p.priority > best.priority || (p.priority == best.priority && id < best.id)))
+			best = p;
+	return best?.id;
+}
+
+// Within the subnet of the device's own address, the cluster address goes on as
+// /32. Linux would otherwise make it the primary address whenever the DHCP
+// address changes; it would then be the source of outgoing traffic, and removing
+// it would take every other address of that subnet with it.
+function vip_form(vip) {
+	let ip = split(vip, "/")[0], mine = iptoarr(self.address ?? ""), other = iptoarr(ip);
+	if (length(mine) != 4 || length(other) != 4 || type(self.mask) != "int")
+		return vip;
+	for (let i = 0, bits = self.mask; i < 4; i++, bits -= 8) {
+		let m = bits >= 8 ? 255 : bits <= 0 ? 0 : (0xff << (8 - bits)) & 0xff;
+		if ((mine[i] & m) != (other[i] & m))
+			return vip;
+	}
+	return ip + "/32";
+}
+
+function update_address(stopping) {
+	let vip = !stopping && leader() == self.id ? profile?.cluster?.address : null;
+	if (vip)
+		vip = vip_form(vip);
+	if (gave_vip && (gave_vip.ip != vip || gave_vip.dev != self.admin)) {
+		run("ip", "addr", "del", gave_vip.ip, "dev", gave_vip.dev);
+		gave_vip = null;
+	}
+	if (!vip || !self.admin)
+		return;
+	run("ip", "addr", "replace", vip, "dev", self.admin);	// a reload may have removed it
+	if (!gave_vip)
+		announce(self.admin, split(vip, "/")[0]);
+	gave_vip = { ip: vip, dev: self.admin };
+}
+
+// --- Receiving ------------------------------------------------------------
+
+// --- Scanning --------------------------------------------------------------
+
+function publish_scans() {
+	for (let r in radios)
+		r.scan = scans[r.name];
+}
+
+// Evaluates what was found and tells the others right away.
+function end_scan() {
+	let took = now() - scanning.start, owners = {};
+	for (let n in [ { id: self.id, radios }, ...values(peers) ])
+		for (let r in n.radios)
+			for (let bssid in r.bssids)
+				owners[bssid] = `${n.id}/${r.name}`;
+	for (let r in scanning.radios) {
+		if (scanning.passes[r.ifname])
+			radio.scan_sample(r);	// unfinished: what it has measured so far
+		scans[r.name] = { ...radio.scan_results(r, owners, (took + 1) * 1000), at: now() };
+	}
+	log(`scanned ${length(scanning.radios)} radios in ${took} s` +
+		(length(scanning.passes) ? `, unfinished: ${join(", ", keys(scanning.passes))}` : ""));
+	scan_id = scanning.id;
+	scanning.timer.cancel();
+	scanning = null;
+	publish_scans();
+	hello();
+	timer.set(100);
+}
+
+// All radios of a node scan at once, they are on different bands. Each does two
+// passes, as a beacon can get lost.
+function begin_scan(id) {
+	if (scanning)
+		return;
+	scanning = { id, start: now(), radios, passes: {}, timer: uloop.timer(SCAN_SLOT * 1000 - 500, end_scan) };
+	for (let r in radios) {
+		r.last = radio.survey(r.ifname);
+		r.load = {};
+		r.frequencies = radio.frequencies(r);
+		if (radio.scan(r.ifname, r.frequencies))
+			scanning.passes[r.ifname] = 2;
+		else
+			log(`cannot scan on ${r.ifname}`);
+	}
+	if (!length(scanning.passes))
+		end_scan();
+}
+
+function scan_ended(ifname) {
+	if (!scanning?.passes[ifname])
+		return;
+	let r = filter(scanning.radios, r => r.ifname == ifname)[0];
+	radio.scan_sample(r);
+	if (--scanning.passes[ifname] && radio.scan(ifname, r.frequencies))
+		return;
+	delete scanning.passes[ifname];
+	if (!length(scanning.passes))
+		end_scan();
+}
+
+// The order comes with the request, so it is the same for everybody. Who is not on
+// the list does not scan this time, but is still heard by the others.
+function schedule_scan(id, order) {
+	let turn = index(order, self.id);
+	if (turn < 0 || done_scans[id])
+		return;
+	done_scans[id] = true;
+	scan_timer?.cancel();
+	scan_timer = uloop.timer(turn * SCAN_SLOT * 1000 + 1, () => begin_scan(id));
+}
+
+function all_scanned() {
+	for (let id in planning.order)
+		if ((id == self.id ? scan_id : peers[id] ? peers[id].scan_id : planning.id) != planning.id)
+			return false;
+	return true;
+}
+
+// Makes the current profile file the revision this node stands for.
+function publish(rev, hash) {
+	store(PUBLISHED, readfile(PROFILE) ?? "");
+	state.rev = rev;
+	state.hash = hash;
+	save_state();
+}
+
+function accept_profile(m) {
+	// During a trial the answer has to wait, the next hello asks again.
+	if (trial || type(m.text) != "string" || sha256(m.text) != m.hash || !newer(m, state))
+		return;
+	if (length(readfile(PROFILE)))
+		store(DIR + "profile.previous", readfile(PROFILE));
+	store(PROFILE, m.text);
+	publish(m.rev, m.hash);
+	log(`received profile revision ${m.rev} from ${m.id}`);
+	timer.set(500);
+}
+
+// Rejects played back packets. A node numbers its packets with (epoch, t): epoch
+// grows with every boot, t is its monotonic clock. Whatever is not newer than the
+// last packet accepted from that node is dropped. A node unheard for TIMEOUT is
+// forgotten, so one that lost its state (reflashed) is back after that time.
+function fresh(m) {
+	if (type(m.epoch) != "int" || type(m.t) != "int")
+		return false;
+	let c = clocks[m.id];
+	if (c && now() - c.seen <= TIMEOUT && (m.epoch < c.epoch || (m.epoch == c.epoch && m.t <= c.t)))
+		return false;
+	clocks[m.id] = { epoch: m.epoch, t: m.t, seen: now() };
+	return true;
+}
+
+// --- Adoption ---------------------------------------------------------------
+
+// Lists a device that announced itself. Anyone on lan can send this, so it is
+// only shown; a person decides. What gets shown is restricted to harmless text.
+function candidate(text, from) {
+	let m;
+	try {
+		m = json(text);
+	}
+	catch (e) {
+		return;
+	}
+	let mac = type(m?.mac) == "string" ? lc(m.mac) : "", iface = from.interface ?? self.lan;
+	if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) || mac == self.id || peers[mac] ||
+	    !match(from.address, /^fe80:[0-9a-f:]+$/) || !match(iface, /^[A-Za-z0-9_.-]+$/))
+		return;
+	// Full: the one heard least recently makes room, so forged entries cannot
+	// keep a real device out for long.
+	if (!candidates[mac] && length(candidates) >= MAX_CANDIDATES) {
+		let oldest = sort(filter(values(candidates), c => !c.adopting), (a, b) => a.seen - b.seen)[0];
+		if (!oldest)
+			return;
+		delete candidates[oldest.mac];
+	}
+	let clean = v => type(v) == "string" ? substr(replace(v, /[^A-Za-z0-9 ._()+-]/g, ""), 0, 64) : null;
+	let address = `${from.address}%${iface}`, c = candidates[mac];
+	// The same MAC from another address: someone else claims to be this device.
+	// It is not adopted then, its keys would go to whoever answers.
+	let conflict = c?.conflict || (c && c.address != address);
+	candidates[mac] = { ...(c ?? {}), mac, model: clean(m.model), hostname: clean(m.hostname),
+		open: m.open === true, address: c?.address ?? address, conflict, seen: now() };
+}
+
+// Installs the cluster on a waiting device over SSH, see /usr/libexec/apcluster/adopt.
+function adopt(mac) {
+	let c = candidates[lc(mac ?? "")];
+	if (!c)
+		return { error: "no such device waiting" };
+	if (!access(DIR + "adopt.key"))
+		return { error: `${DIR}adopt.key is missing, see prepare.sh` };
+	if (c.conflict)
+		return { error: "this MAC was announced from two addresses; not adopted, check the network" };
+	if (c.adopting)
+		return {};
+	c.adopting = true;
+	c.result = null;
+	log(`adopting ${c.mac} at ${c.address}`);
+	c.process = uloop.process("/usr/libexec/apcluster/adopt", [ c.address ], {}, code => {
+		c.adopting = false;
+		c.process = null;
+		c.result = code == 0 ? "installed" : `failed (${code})`;
+		log(`adopting ${c.mac}: ${c.result}`);
+	});
+	return {};
+}
+
+function handle(packet, from) {
+	if (substr(packet, 0, length(ANNOUNCE)) == ANNOUNCE)
+		return candidate(substr(packet, length(ANNOUNCE)), from);
+	let m = crypto.open(packet);
+	if (!m || m.v != PROTOCOL || m.id == self.id || type(m.id) != "string" || type(m.rev) != "int" || !fresh(m))
+		return;
+	switch (m.type) {
+	case "hello":
+		peers[m.id] = { ...m, seen: now(), ll: `${from.address}%${from.interface ?? self.lan}` };
+		delete candidates[m.id];	// adopted
+		if (gave_vip && leader() != self.id)
+			update_address();	// a better one is up, let go at once
+		if (planning && all_scanned() && profile && !trial && !length(errors))
+			timer.set(100);
+		if (newer(m, state))
+			send({ type: "want", rev: state.rev }, from.address);
+		break;
+	case "want":
+		if (state.rev >= 0 && m.rev <= state.rev)
+			send({ type: "profile", rev: state.rev, hash: state.hash, applied: !trial && signature() == state.applied,
+				text: readfile(PUBLISHED) }, from.address);
+		break;
+	case "profile":
+		accept_profile(m);
+		break;
+	case "scan":
+		// Right after a start nobody's last packet is known yet, so an old one
+		// played back would pass once. Scans only from nodes heard by then.
+		if (is_ready() && peers[m.id])
+			schedule_scan(m.scan, m.order);
+		break;
+	case "bye":
+		delete peers[m.id];
+		timer.set(500);
+	}
+}
+
+// One packet that trips over something must not stop the receiving: an
+// exception here would leave the socket unread for good.
+function receive() {
+	for (let from = {}, packet; (packet = sock.recv(65535, socket.MSG_DONTWAIT, from)); from = {}) {
+		if ((flood[from.address] = (flood[from.address] ?? 0) + 1) > FLOOD)
+			continue;	// opening a packet costs a hash over all of it
+		try {
+			handle(packet, from);
+		}
+		catch (e) {
+			log(`packet from ${from.address}: ${e}\n${e.stacktrace?.[0]?.context}`);
+		}
+	}
+}
+
+// (Re)opens the socket when lan appears or changes its device.
+function ensure_socket() {
+	read_lan();
+	if (sock && sock_ifindex == self.ifindex)
+		return true;
+	sock_handle?.delete();
+	sock?.close();
+	sock = sock_handle = null;
+	if (!self.ifindex)
+		return false;
+	sock = socket.create(socket.AF_INET6, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK);
+	sock?.setopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, true);
+	sock?.setopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.lan);
+	sock?.setopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, false);
+	if (!sock?.bind({ family: socket.AF_INET6, address: "::", port: PORT })) {
+		log(`cannot open socket on ${self.lan}: ${socket.error()}`);
+		sock?.close();
+		sock = null;
+		return false;
+	}
+	sock_handle = uloop.handle(sock, receive, uloop.ULOOP_READ);
+	sock_ifindex = self.ifindex;
+	return true;
+}
+
+// --- Profile: publish, apply, roll back -----------------------------------
+
+// Notices edits made with LuCI, uci or an editor.
+function check_profile() {
+	let text = readfile(PROFILE) ?? "", hash = sha256(text);
+	if (hash == profile_hash)
+		return;
+	profile_hash = hash;
+	let p = load_profile(cursor());
+	errors = [ ...p.errors ];
+	if (length(text) > MAX_PROFILE)
+		push(errors, "profile is too large");
+	if (length(errors)) {
+		log(`profile not used: ${join("; ", errors)}`);
+		// A broken seed must not lock the node out: with -1 it still fetches the
+		// cluster's profile, and its own is never handed on.
+		if (state.rev == null)
+			publish(-1, hash);
+		return;
+	}
+	profile = p;
+	// Shipped with the image: only a seed, loses against any published revision.
+	if (state.rev == null)
+		publish(length(p.wifis) ? 0 : -1, hash);
+}
+
+// Called once the profile file is known to work here: turns an edit into a revision.
+function publish_edit() {
+	if (profile_hash == state.hash)
+		return;
+	let rev = max(state.rev, 0);
+	for (let id, peer in peers)
+		rev = max(rev, peer.rev);
+	// Another node published while this edit was on trial: the edit is based on
+	// an older revision and would undo that one. It is kept aside, not published.
+	if (rev > max(state.rev, 0)) {
+		store(DIR + "profile.conflict", readfile(PROFILE) ?? "");
+		store(PROFILE, readfile(PUBLISHED) ?? "");
+		notice = `revision ${rev} came from another node while the last edit was tried here; the edit was not published, see ${DIR}profile.conflict`;
+		log(notice);
+		return;
+	}
+	publish(rev + 1, profile_hash);
+	notice = null;
+	log(`published local change as revision ${state.rev}`);
+}
+
+function snapshot() {
+	let files = {};
+	for (let c in CONFIGS)
+		files[c] = readfile(CONF + c) ?? "";
+	return files;
+}
+
+function finish_trial() {
+	delete state.trial;
+	save_state();
+	unlink(DIR + "backup.json");
+}
+
+function roll_back(reason) {
+	log(`rolling back: ${reason}`);
+	let backup = json(readfile(DIR + "backup.json"));
+	for (let c in CONFIGS)
+		store(CONF + c, backup[c]);
+	store(RULES, backup.isolation || "table bridge apcluster\ndelete table bridge apcluster\n");
+	run("nft", "-f", RULES);
+	last_rules = null;
+	// A received revision that cut this node off is not tried again, also not after
+	// a restart. An own edit is undone in the file itself and needs no such mark.
+	rejected = state.rejected = trial.profile == state.hash ? trial.signature : null;
+	if (trial.profile != state.hash) {
+		// Our own edit: it never left this node, so return to the published profile.
+		store(DIR + "profile.rejected", readfile(PROFILE) ?? "");
+		store(PROFILE, readfile(PUBLISHED) ?? "");
+		notice = `the last edit cut this node off and was undone, see ${DIR}profile.rejected`;
+	}
+	rendered = trial = null;
+	finish_trial();
+	run("reload_config");
+}
+
+function check_trial() {
+	if (!trial)
+		return;
+	let heard = !trial.had_peers;
+	for (let id, p in peers)
+		heard = heard || p.seen > trial.start + SETTLE;
+	// With a separate management network the node must also have got an address there.
+	let reachable = rendered && (rendered.management == "lan" || self.address);
+	if (heard && reachable) {
+		let edited = trial.profile != profile_hash;	// again, while on trial
+		state.applied = trial.signature;
+		trial = null;
+		finish_trial();
+		log("change confirmed");
+		if (!edited)
+			publish_edit();
+	}
+	else if (now() > trial.start + TRIAL)
+		roll_back(heard ? "no address on the management network" : "no other node reachable after the change");
+}
+
+function apply() {
+	if (!profile || length(errors) || (state.rev < 0 && profile_hash == state.hash))
+		return;
+	if (state.rev == 0 && !state.applied && now() < self.started + LISTEN)
+		return;
+	let sig = signature();
+	// Always once after a start, to pick up changed LAN ports or radios.
+	let dirty = !trial && (sig != state.applied || !rendered);
+	if (sig == rejected || (rendered && !dirty))
+		return;
+	// A trial needs to know who answered before; right after a start nobody has.
+	if (dirty && !is_ready())
+		return;
+
+	let before = snapshot(), cur = cursor();
+	try {
+		rendered = render(cur, profile, node_name(self.id), self.board, self.bridge, self.id, radio.hw_width);
+	}
+	catch (e) {
+		log(`cannot render profile: ${e}\n${e.stacktrace?.[0]?.context}`);
+		rejected = sig;
+		return;
+	}
+	for (let w in rendered.warnings)
+		log(w);
+	rejected = null;
+	if (state.rejected) {
+		delete state.rejected;
+		save_state();
+	}
+	if (!dirty)
+		return;		// resuming a trial: already written
+
+	store(DIR + "backup.json", sprintf("%J", { ...before, isolation: readfile(RULES) ?? "" }));
+	for (let c in CONFIGS)
+		cur.commit(c);
+	if (sprintf("%J", snapshot()) == sprintf("%J", before)) {
+		unlink(DIR + "backup.json");
+		state.applied = sig;
+		save_state();
+		publish_edit();
+		return;
+	}
+	// Persisted, so a power cut during the trial still ends in a decision.
+	state.trial = { signature: sig, profile: profile_hash, had_peers: length(peers) > 0 };
+	trial = { ...state.trial, start: now() };
+	save_state();
+	log("applying profile");
+	run("reload_config");
+}
+
+// Looks up gateways and allowed devices by IP, on every tick in case they change.
+// Cluster nodes acting as gateway are looked up the same way: this depends on their
+// routing only, not on their daemon. Who is switched off keeps the last known MAC.
+function resolve() {
+	let wanted = {};
+	for (let c in rendered?.clients) {
+		if (!c.isolate)
+			continue;
+		let n = profile.networks[c.network], ips = (wanted[c.network] ??= {});
+		if (n?.gateway_ip && n.gateway != node_name(self.id))
+			ips[n.gateway_ip] = true;
+		for (let ip in c.allow_ip)
+			ips[ip] = true;
+	}
+	for (let name, ips in wanted) {
+		if (!length(ips))
+			continue;
+		let dev = ubus.call("network.interface." + rendered.interfaces[name], "status")?.l3_device;
+		for (let ip, macs in dev ? probe(dev, keys(ips)) : {}) {
+			let key = `${name}/${ip}`;
+			if (sprintf("%J", macs) != sprintf("%J", resolved[key]))
+				log(`${ip} in '${name}' is ${join(", ", macs)}`);
+			resolved[key] = macs;
+		}
+	}
+}
+
+function update_isolation() {
+	if (!rendered)
+		return;		// keep what the init script loaded
+	let macs = (network, ip) => resolved[`${network}/${ip}`] ?? [];
+	let gateways = {};
+	for (let name, n in profile?.networks)
+		// On the gateway itself the address is its own: clients must not pose as it either.
+		gateways[name] = [ ...n.gateway_mac, ...macs(name, n.gateway_ip), ...(n.gateway == node_name(self.id) ? [ self.id ] : []) ];
+	let rules = isolation_rules(rendered.clients, profile.networks, gateways, macs);
+	if (rules == last_rules)
+		return;
+	store(RULES, rules);	// loaded by the init script before Wi-Fi starts
+	if (run("nft", "-f", RULES))
+		last_rules = rules;
+	else
+		log("cannot load isolation rules, is kmod-nft-bridge installed?");
+}
+
+// --- Channel planning -----------------------------------------------------
+
+function measure() {
+	radios = radio.list(ubus);
+	publish_scans();
+}
+
+// Asks everybody to scan in a fixed order. The plan follows when all have reported,
+// or after the time they need at most.
+function start_planning() {
+	if (planning)
+		return;
+	let order = sort([ self.id, ...keys(peers) ]), id = `${self.id}/${now()}`;
+	planning = { id, order, end: now() + length(order) * SCAN_SLOT + HELLO };
+	log(`planning channels, ${length(order)} nodes scan`);
+	send({ type: "scan", rev: state.rev, scan: id, order });
+	schedule_scan(id, order);
+}
+
+// The result goes into the profile like any other edit: visible, tested, replicated.
+function finish_planning() {
+	planning = null;
+	let all = [];
+	for (let n in [ { id: self.id, radios }, ...values(peers) ])
+		for (let r in n.radios)
+			push(all, { ...r, ...(r.scan ?? {}), key: `${n.id}/${r.name}`,
+				allowed: channel_choice(profile, node_name(n.id), r.band).allowed });
+	let result = plan(all), cur = cursor(), moved = 0;
+	last_plan = { time: time(), before: result.before, after: result.after, moved };
+	// Small gains are not worth disconnecting clients.
+	if (result.valid && result.after >= result.before * 0.9)
+		return log("channels are fine as they are");
+	for (let r in all) {
+		let ch = result.channels[r.key];
+		if (!length(r.allowed) || profile.channels[r.key] == ch)
+			continue;
+		let id = split(r.key, "/"), name = `c_${replace(id[0], /:/g, "")}_${id[1]}`;
+		cur.set("apcluster_profile", name, "channel");
+		for (let k, v in { mac: id[0], radio: id[1], channel: `${ch}` })
+			cur.set("apcluster_profile", name, k, v);
+		if (ch != r.channel)
+			moved++;
+	}
+	last_plan.moved = moved;
+	cur.commit("apcluster_profile");
+	log(sprintf("new channel plan, %d radios move, cost %.2f -> %.2f", moved, result.before, result.after));
+}
+
+function update_planning() {
+	let t = localtime(), hour = profile?.cluster?.replan;
+	if (hour != null && t.hour == int(hour) && t.year > 2024 && last_replan != t.yday && leader() == self.id) {
+		last_replan = t.yday;
+		start_planning();
+	}
+	if (!planning || (now() < planning.end && !all_scanned()))
+		return;
+	if (profile && !trial && !length(errors))
+		finish_planning();
+	else if (!profile || length(errors) || now() > planning.end + TRIAL) {
+		log("channel planning given up: the profile has errors or a trial does not end");
+		planning = null;
+	}
+}
+
+// --- Shared logins ------------------------------------------------------------
+
+// Root's password and SSH keys as the profile says. Nothing here can cut a node
+// off, so it needs no trial; files are only written when something differs.
+function apply_logins() {
+	if (!profile || length(errors))
+		return;
+	let c = profile.cluster, keys = type(c.ssh_key) == "array" ? c.ssh_key : c.ssh_key != null ? [ c.ssh_key ] : [];
+	if (c.root_password && root_password("/etc/shadow", c.root_password))
+		log("root password set as in the profile");
+	// Only once the profile names keys, or named some before: others leave dropbear alone.
+	if ((length(keys) || access(DIR + "managed_keys")) && access("/etc/dropbear/") &&
+	    ssh_keys("/etc/dropbear/authorized_keys", DIR + "managed_keys", keys))
+		log("SSH keys set as in the profile");
+}
+
+// Hostname from this node's section, time zone for all: into the system config,
+// which the system service then applies. Like the logins, without a trial.
+function apply_system() {
+	if (!profile || length(errors))
+		return;
+	let me = profile.nodes[node_name(self.id)], c = profile.cluster, want = {};
+	if (me?.hostname)
+		want.hostname = me.hostname;
+	if (c.zonename) {
+		want.zonename = c.zonename;
+		want.timezone = c.timezone;
+	}
+	if (!length(want))
+		return;
+	let cur = cursor(), sec;
+	cur.foreach("system", "system", s => { sec ??= s[".name"]; });
+	let changes = filter(keys(want), k => sec && cur.get("system", sec, k) != want[k]);
+	if (!length(changes))
+		return;
+	for (let k in changes)
+		cur.set("system", sec, k, want[k]);
+	cur.commit("system");
+	run("/etc/init.d/system", "reload");
+	self.hostname = trim(readfile("/proc/sys/kernel/hostname") ?? self.hostname);
+	log(`system: ${join(", ", map(changes, k => `${k} ${want[k]}`))}`);
+}
+
+// From LuCI: gives a node a name. Its section in the profile is created if it has
+// none yet; the name spreads like any edit and the node takes it as hostname.
+function rename_node(mac, name) {
+	mac = lc(mac ?? "");
+	if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) || !match(name ?? "", /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/))
+		return { error: "a name may use letters, digits and - (at most 63)" };
+	let cur = cursor(), sec;
+	cur.load("apcluster_profile");
+	cur.foreach("apcluster_profile", "node", s => { if (lc(s.mac ?? "") == mac) sec ??= s[".name"]; });
+	if (!sec) {
+		// From the end of the MAC; another section of that name gets a digit in front.
+		let tail = substr(replace(mac, /:/g, ""), 6);
+		sec = "n_" + tail;
+		for (let i = 0; cur.get("apcluster_profile", sec) && i < 10; i++)
+			sec = `n${i}${tail}`;
+		if (cur.get("apcluster_profile", sec))
+			return { error: "no free name for a new section, add it in the profile" };
+		cur.set("apcluster_profile", sec, "node");
+		cur.set("apcluster_profile", sec, "mac", mac);
+	}
+	cur.set("apcluster_profile", sec, "hostname", name);
+	cur.commit("apcluster_profile");
+	log(`${mac} is now called ${name}`);
+	return {};
+}
+
+// The name to show: the one in the profile, else the section's, else what it reports.
+function display_name(id, reported) {
+	let name = node_name(id);
+	return profile?.nodes?.[name]?.hostname ?? name ?? reported;
+}
+
+// From LuCI: sets the password here and puts its hash into the profile, which
+// spreads like any edit. The password itself is stored nowhere.
+function set_password(pw) {
+	if (type(pw) != "string" || length(pw) < 8 || match(pw, /[\n\r]/))
+		return { error: "the password needs at least 8 characters" };
+	let root_hash = () => split(filter(split(readfile("/etc/shadow") ?? "", "\n"), l => substr(l, 0, 5) == "root:")[0] ?? "", ":")[1];
+	let before = root_hash();
+	let p = popen("passwd root >/dev/null 2>&1", "w");
+	p.write(`${pw}\n${pw}\n`);
+	p.close();
+	let hash = root_hash();
+	if (!match(hash ?? "", HASH) || hash == before)
+		return { error: "passwd did not set a password" };
+	let cur = cursor();
+	cur.load("apcluster_profile");
+	if (!cur.get("apcluster_profile", "cluster"))
+		cur.set("apcluster_profile", "cluster", "cluster");
+	cur.set("apcluster_profile", "cluster", "root_password", hash);
+	cur.commit("apcluster_profile");
+	log("new root password, spreading its hash");
+	return length(errors) ? { error: `set here; the profile has errors and spreads only once they are fixed: ${join("; ", errors)}` } : {};
+}
+
+// --- Rollouts: program and firmware updates ------------------------------------
+
+// Works through nodes one after another: runs `script` with the node's link-local
+// address and `args`, then waits until `back(peer, before)` holds. Stops at the
+// first failure, so a bad update or image never reaches more than one node.
+// `last` runs at the end, for this node itself.
+function start_rollout(kind, ids, script, args, back, last, run_limit) {
+	if (rollout && !rollout.finished)
+		return { error: `a ${rollout.kind} is still running` };
+	let busy = filter(values(peers), p => p.rolling);
+	if (length(busy))
+		return { error: `${busy[0].hostname} runs a ${busy[0].rolling} at the moment` };
+	if (!length(ids) && !last)
+		return { error: "no access point needs it" };
+	rollout = { kind, queue: ids, done: [], script, args, back, last, run_limit: run_limit ?? ROLL_RUN, started: now() };
+	log(`${kind}: ${length(ids)} access points, one after another`);
+	timer.set(100);
+	return { nodes: length(ids) };
+}
+
+function finish_rollout(error) {
+	rollout.finished = now();
+	rollout.error = error;
+	log(error ? `${rollout.kind} stopped: ${error}` : `${rollout.kind} done: ${join(", ", rollout.done)}`);
+	if (!error && rollout.last) {
+		log(`${rollout.kind}: now this access point`);
+		rollout.last();
+	}
+	else if (rollout.image)
+		unlink(rollout.image);	// an image in RAM is no longer needed
+}
+
+function step_rollout() {
+	let r = rollout, c = r?.current;
+	if (!r || r.finished)
+		return;
+	if (!c) {
+		if (!length(r.queue))
+			return finish_rollout(null);
+		let id = shift(r.queue), p = peers[id];
+		if (!p?.ll)
+			return finish_rollout(`${id} is not reachable`);
+		r.current = c = { id, name: p.hostname, since: now(), before: p };
+		log(`${r.kind}: ${c.name} (${id})`);
+		let key = match(p.hostkey ?? "", /^ssh-ed25519 [A-Za-z0-9+\/]+=*$/) ? p.hostkey : null;
+		if (!key)
+			log(`${c.name} reports no host key (older version): its identity is not checked`);
+		c.process = uloop.process(r.script, [ ...r.args[0], p.ll, ...r.args[1] ], key ? { APC_HOSTKEY: key } : {}, code => {
+			c.exit = code;
+			timer.set(100);
+		});
+		return;
+	}
+	if (c.exit == null) {
+		if (now() - c.since > r.run_limit) {
+			// Stop the script and its ssh, or it might still flash the node later.
+			let pid = c.process?.pid();
+			if (pid) {
+				run("pkill", "-TERM", "-P", `${pid}`);
+				run("kill", "-TERM", `${pid}`);
+			}
+			finish_rollout(`${c.name} did not answer`);
+		}
+		return;
+	}
+	if (c.exit == UNCHANGED) {
+		push(r.done, `${c.name} (unchanged)`);
+		r.current = null;
+		return step_rollout();
+	}
+	if (c.exit != 0)
+		return finish_rollout(`${c.name} failed (${c.exit}), see the log`);
+	c.ran ??= now();
+	if (peers[c.id] && r.back(peers[c.id], c.before)) {
+		push(r.done, c.name);
+		r.current = null;
+		return step_rollout();
+	}
+	if (now() - c.ran > ROLL_BACK)
+		finish_rollout(`${c.name} did not come back`);
+}
+
+// This node's program to every node that runs another version. Their key and
+// profile stay; adopt installs the program and restarts the daemon.
+function update_all() {
+	let ids = filter(keys(peers), id => peers[id].version != self.version);	// none: older than versions
+	return start_rollout("program update", ids, LIBEXEC + "adopt", [ [], [] ],
+		p => p.version == self.version);
+}
+
+// Which access points an uploaded image is for, by the image's metadata.
+function firmware_check() {
+	if (!access(FIRMWARE))
+		return { error: "no image uploaded" };
+	let f = popen(`${LIBEXEC}firmware info ${FIRMWARE}`), meta;
+	try {
+		meta = json(f.read("all"));
+	}
+	catch (e) {
+		meta = null;
+	}
+	f.close();
+	if (!meta?.supported_devices)
+		return { error: "not a sysupgrade image with metadata" };
+	let fits = board => board && board in meta.supported_devices, nodes = [];
+	for (let n in [ { id: self.id, hostname: self.hostname, board: self.board.model?.id, release: self.release }, ...values(peers) ])
+		push(nodes, { id: n.id, name: display_name(n.id, n.hostname), board: n.board, release: n.release, fits: fits(n.board) });
+	return { version: meta.version, supported: meta.supported_devices, nodes };
+}
+
+// Flashes the uploaded image, keeping settings, on every node it fits, this one
+// last if asked. A node is back when it says hello with a new epoch: it booted.
+function firmware_all(with_self) {
+	let check = firmware_check();
+	if (check.error)
+		return check;
+	let ids = map(filter(check.nodes, n => n.fits && n.id != self.id), n => n.id);
+	let me = with_self && filter(check.nodes, n => n.id == self.id)[0]?.fits;
+	// From here on the image is ours: another upload cannot change it under way.
+	let image = TMP + "firmware.bin";
+	if (rollout && !rollout.finished)
+		return { error: `a ${rollout.kind} is still running` };
+	if (!rename(FIRMWARE, image))
+		return { error: "cannot take over the uploaded image" };
+	let r = start_rollout("firmware update", ids, LIBEXEC + "firmware", [ [ "flash" ], [ image ] ],
+		(p, before) => p.epoch > before.epoch,
+		me ? () => uloop.process(LIBEXEC + "firmware", [ "flash", "local", image ], {}, code => code && log(`flashing this access point failed (${code})`)) : null);
+	if (r.error)
+		unlink(image);
+	else
+		rollout.image = image;
+	return r;
+}
+
+// Every node builds and installs its own image with owut: its model, its packages,
+// settings kept. Without a version, owut stays at the installed release.
+function owut_all(version, with_self) {
+	if (version && !match(version, /^[0-9A-Za-z.-]+$/))
+		return { error: `bad version '${version}'` };
+	let missing = filter(values(peers), p => !p.owut);
+	if (length(missing))
+		return { error: `owut is not installed on ${join(", ", map(missing, p => p.hostname))}` };
+	let me = with_self && access("/usr/bin/owut");
+	if (with_self && !me)
+		return { error: "owut is not installed on this access point" };
+	let args = version ? [ version ] : [];
+	return start_rollout("firmware update (owut)", keys(peers), LIBEXEC + "firmware", [ [ "owut" ], args ],
+		(p, before) => p.epoch > before.epoch,
+		me ? () => uloop.process(LIBEXEC + "firmware", [ "owut", "local", ...args ], {}, code =>
+			code && code != UNCHANGED && log(`owut on this access point failed (${code})`)) : null,
+		OWUT_RUN);
+}
+
+// --- Status for LuCI and `ubus call apcluster status` ---------------------
+
+function warnings() {
+	let out = [ ...errors, ...(rendered?.warnings ?? []) ];
+	for (let c in rendered?.clients) {
+		let n = profile.networks[c.network];
+		for (let ip in c.isolate ? c.allow_ip : [])
+			if (!resolved[`${c.network}/${ip}`])
+				push(out, `allowed device ${ip} in '${c.network}' has not answered yet`);
+		if (c.isolate && n && n.gateway != node_name(self.id) && !length(n.gateway_mac) && !resolved[`${c.network}/${n.gateway_ip}`])
+			push(out, n.gateway_ip
+				? `gateway ${n.gateway_ip} of '${c.network}' does not answer, isolated clients are offline`
+				: `network '${c.network}' is isolated but has neither gateway_ip nor gateway_mac, clients are offline`);
+	}
+	if (notice)
+		push(out, notice);
+	else if (rejected)
+		push(out, "the current revision was rolled back on this node");
+	if (match(readfile("/etc/shadow") ?? "", /^root::/))
+		push(out, "root has no password: anyone on the lan can read the cluster key");
+	return uniq(out);
+}
+
+function status() {
+	let nodes = [], t = now();
+	for (let n in [ { ...(self.hello ?? {}), id: self.id, seen: t }, ...values(peers) ])
+		push(nodes, {
+			id: n.id, name: display_name(n.id, n.hostname), address: n.address, model: n.model,
+			leader: n.id == leader(), self: n.id == self.id, uptime: n.uptime, age: t - n.seen,
+			rev: n.rev, applied: n.applied, wifi: expand(n.wifi), radios: n.radios, sightings: n.sightings,
+			trimmed: n.trimmed, version: n.version, release: n.release, board: n.board, owut: n.owut
+		});
+	let waiting = map(values(candidates), c => ({ mac: c.mac, model: c.model, hostname: c.hostname,
+		open: c.open, address: c.address, conflict: c.conflict, age: t - c.seen, adopting: c.adopting, result: c.result }));
+	return { rev: state.rev, trial: trial ? TRIAL - (t - trial.start) : null, warnings: warnings(),
+		planning: planning ? max(planning.end - t, 0) : null, last_plan, nodes, candidates: waiting,
+		probing: length(sightings),	// clients of other nodes heard looking around lately
+		version: self.version,
+		rollout: rollout ? { kind: rollout.kind, current: rollout.current?.name, done: rollout.done,
+			left: map(rollout.queue, id => peers[id]?.hostname ?? id), error: rollout.error,
+			finished: rollout.finished != null } : null };
+}
+
+// --- Main loop ------------------------------------------------------------
+
+// One stage that trips over something must not stop the others: a node that
+// stops saying hello drops out of the cluster while its Wi-Fi keeps running.
+function stage(fn) {
+	try {
+		return fn();
+	}
+	catch (e) {
+		log(`${e}\n${e.stacktrace?.[0]?.context}`);
+	}
+}
+
+function tick() {
+	timer.set(HELLO * 1000);
+	stage(() => {
+		let online = ensure_socket();
+		for (let id, p in peers)
+			if (now() - p.seen > TIMEOUT) {
+				log(`lost node ${p.hostname} (${id})`);
+				delete peers[id];
+			}
+		for (let id, c in clocks)
+			if (now() - c.seen > TIMEOUT)
+				delete clocks[id];
+		for (let mac, c in candidates)
+			if (now() - c.seen > TIMEOUT && !c.adopting)
+				delete candidates[mac];
+		for (let mac, bands in sightings) {
+			for (let b, s in bands)
+				if (now() - s.seen > SIGHTING)
+					delete bands[b];
+			if (!length(bands))
+				delete sightings[mac];
+		}
+		for (let k in keys(flood))
+			delete flood[k];
+		for (let fn in [ check_profile, check_trial, apply, apply_logins, apply_system, measure, subscribe_probes ])
+			stage(fn);
+		if (online)
+			stage(hello);
+		for (let fn in [ update_planning, update_address, resolve, update_isolation, step_rollout ])
+			stage(fn);
+	});
+}
+
+let main = cursor().get_all("apcluster", "main") ?? {};
+if (length(main.key) < 32) {
+	log("option key in /etc/config/apcluster must have at least 32 characters");
+	exit(1);
+}
+
+for (let d in [ DIR, WG_DIR, TMP, TMP + "uci" ]) {
+	mkdir(d);
+	chmod(d, 0700);
+}
+uloop.init();
+ubus = libubus.connect();
+crypto = create_seal(main.key);
+uloop.guard(e => log(`${e}\n${e.stacktrace?.[0]?.context}`));
+scan_listener = radio.on_scan_end(scan_ended);	// keep the reference, or it is collected
+probe_sub = ubus.subscriber(heard_probe, lost_probes);
+self.started = now();
+read_lan();
+read_identity(main);
+if (!self.id) {
+	log("waiting for lan");
+	exit(1);		// procd restarts us
+}
+state = json(readfile(DIR + "state.json") ?? "{}");
+rejected = state.rejected;
+// A new epoch per boot: the monotonic clock in the packets starts again from zero.
+let boot = trim(readfile("/proc/sys/kernel/random/boot_id") ?? "");
+if (!boot || state.boot != boot) {
+	state.epoch = (state.epoch ?? 0) + 1;
+	state.boot = boot;
+	save_state();
+}
+if (state.trial)
+	trial = { ...state.trial, start: now() };
+
+// ucode rejects arguments a method does not declare, and LuCI's calls always
+// carry the session through uhttpd.
+const SESSION = { ubus_rpc_session: "" };
+ubus.publish("apcluster", {
+	status: { args: SESSION, call: req => req.reply(status()) },
+	plan: { args: SESSION, call: req => { start_planning(); req.reply({}); } },
+	adopt: { args: { ...SESSION, mac: "" }, call: req => req.reply(adopt(req.args.mac)) },
+	update: { args: SESSION, call: req => req.reply(update_all()) },
+	firmware_check: { args: SESSION, call: req => req.reply(firmware_check()) },
+	firmware: { args: { ...SESSION, self: true }, call: req => req.reply(firmware_all(req.args.self)) },
+	owut: { args: { ...SESSION, version: "", self: true }, call: req => req.reply(owut_all(req.args.version, req.args.self)) },
+	set_password: { args: { ...SESSION, password: "" }, call: req => req.reply(set_password(req.args.password)) },
+	rename: { args: { ...SESSION, mac: "", name: "" }, call: req => req.reply(rename_node(req.args.mac, req.args.name)) }
+});
+timer = uloop.timer(1000, tick);
+uloop.run();
+update_address(true);
+send({ type: "bye", rev: state.rev });

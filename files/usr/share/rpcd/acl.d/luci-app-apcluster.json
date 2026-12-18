@@ -1,0 +1,15 @@
+{
+	"luci-app-apcluster": {
+		"description": "Grant access to the AP cluster",
+		"read": {
+			"ubus": { "apcluster": [ "status" ], "luci-rpc": [ "getDHCPLeases" ], "luci": [ "getTimezones" ] },
+			"uci": [ "apcluster_profile" ]
+		},
+		"write": {
+			"ubus": { "apcluster": [ "plan", "adopt", "update", "firmware_check", "firmware", "owut", "set_password", "rename" ] },
+			"cgi-io": [ "upload" ],
+			"file": { "/tmp/apcluster-firmware.bin": [ "write" ] },
+			"uci": [ "apcluster_profile" ]
+		}
+	}
+}

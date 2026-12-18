@@ -1,0 +1,4 @@
+{ "model": { "id": "tplink,archer-c5-v1", "name": "TP-Link Archer C5 v1" },
+  "switch": { "switch0": { "enable": true, "reset": true,
+    "ports": [ { "num": 0, "device": "eth1", "need_tag": false, "want_untag": true }, { "num": 2, "role": "lan" }, { "num": 3, "role": "lan" }, { "num": 4, "role": "lan" }, { "num": 5, "role": "lan" }, { "num": 6, "device": "eth0", "need_tag": false, "want_untag": true }, { "num": 1, "role": "wan" } ],
+    "roles": [ { "role": "lan", "ports": "2 3 4 5 0", "device": "eth1" }, { "role": "wan", "ports": "1 6", "device": "eth0" } ] } } }

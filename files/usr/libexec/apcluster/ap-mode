@@ -1,0 +1,23 @@
+#!/bin/sh
+# Turns the device into a plain access point: lan becomes a DHCP client and its
+# DHCP server goes off. The uplink belongs into a LAN port. Takes effect with the
+# next reload_config or boot.
+
+mac=$(cat /sys/class/net/br-lan/address 2>/dev/null)
+[ -n "$mac" ] || mac=$(jsonfilter -i /etc/board.json -e '@.network.lan.macaddr' 2>/dev/null)
+[ -n "$mac" ] || mac=$(cat /sys/class/net/eth0/address 2>/dev/null)
+
+uci -q batch <<UCI
+set system.@system[0].hostname='ap-$(echo "$mac" | tr -d : | tail -c 7)'
+set network.lan.proto='dhcp'
+delete network.lan.ipaddr
+delete network.lan.netmask
+delete network.lan.ip6assign
+set dhcp.lan.ignore='1'
+delete dhcp.lan.dhcpv4
+delete dhcp.lan.dhcpv6
+delete dhcp.lan.ra
+commit system
+commit network
+commit dhcp
+UCI
